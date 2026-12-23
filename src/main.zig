@@ -33,6 +33,11 @@ const usage_text =
     \\      --altloc-expand MODE  single (default) | by-id | cartesian
     \\      --max-conformers N    Cap conformers emitted by --altloc-expand (default: 64)
     \\      --output-layout MODE  multi-model (default) | split
+    \\      --prune-clashes       Prune sterically clashing altloc/hetero combinations
+    \\      --altloc-clash-cutoff R  Heavy-atom clash cutoff in Angstrom (default: 1.6)
+    \\      --no-resolve-hetero   Disable spatial grouping of overlapping non-polymer molecules
+    \\      --hetero-overlap-cutoff R  Heavy-atom overlap cutoff in Angstrom (default: 1.5)
+    \\      --no-normalize-microhet  Keep original shared backbone comp_id at microheterogeneity sites
     \\      --model N             Keep specific pdbx_PDB_model_num (default: 1)
     \\      --all-models          Keep all models instead of model 1 only
     \\      --remove-waters       Remove water entities/residues (HOH/DOD/WAT)
@@ -152,6 +157,18 @@ fn parseArgs(args: []const []const u8) CliConfig {
             } else {
                 fail("--output-layout: invalid mode '{s}' (expected multi-model|split)", .{v});
             }
+        } else if (std.mem.eql(u8, a, "--prune-clashes")) {
+            cfg.run.prep_opts.prune_clashes = true;
+        } else if (std.mem.eql(u8, a, "--altloc-clash-cutoff")) {
+            const v = nextVal(args, &i, a);
+            cfg.run.prep_opts.altloc_clash_cutoff = std.fmt.parseFloat(f64, v) catch fail("--altloc-clash-cutoff: invalid float '{s}'", .{v});
+        } else if (std.mem.eql(u8, a, "--no-resolve-hetero")) {
+            cfg.run.prep_opts.resolve_hetero_overlaps = false;
+        } else if (std.mem.eql(u8, a, "--hetero-overlap-cutoff")) {
+            const v = nextVal(args, &i, a);
+            cfg.run.prep_opts.hetero_overlap_cutoff = std.fmt.parseFloat(f64, v) catch fail("--hetero-overlap-cutoff: invalid float '{s}'", .{v});
+        } else if (std.mem.eql(u8, a, "--no-normalize-microhet")) {
+            cfg.run.prep_opts.normalize_microheterogeneity = false;
         } else if (std.mem.eql(u8, a, "--model")) {
             const v = nextVal(args, &i, a);
             cfg.run.prep_opts.model_num = std.fmt.parseInt(i32, v, 10) catch fail("--model: invalid integer '{s}'", .{v});
@@ -409,6 +426,11 @@ test "parseArgs parses altloc expansion and batch flags" {
         "32",
         "--output-layout",
         "split",
+        "--prune-clashes",
+        "--altloc-clash-cutoff",
+        "1.8",
+        "--hetero-overlap-cutoff",
+        "1.4",
         "--remove-waters",
         "--remove-hydrogens",
         "--remove-aids",
@@ -426,6 +448,9 @@ test "parseArgs parses altloc expansion and batch flags" {
     try std.testing.expectEqual(prep.ExpandMode.cartesian, cfg.run.prep_opts.altloc_expand);
     try std.testing.expectEqual(@as(usize, 32), cfg.run.prep_opts.max_conformers);
     try std.testing.expectEqual(zprep.OutputLayout.split, cfg.run.output_layout);
+    try std.testing.expect(cfg.run.prep_opts.prune_clashes);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.8), cfg.run.prep_opts.altloc_clash_cutoff, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.4), cfg.run.prep_opts.hetero_overlap_cutoff, 1e-9);
     try std.testing.expect(cfg.run.prep_opts.remove_waters);
     try std.testing.expect(cfg.run.prep_opts.remove_hydrogens);
     try std.testing.expect(cfg.run.prep_opts.remove_crystallization_aids);
