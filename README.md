@@ -1,0 +1,59 @@
+# zprep
+
+Fast, standalone Zig CLI & library for **mmCIF biological assembly expansion, structure cleaning, covalent unit unification, and missing-residue mapping**, built on `zbiokit-commons` (`prep`, `compress`, `thread`).
+
+## Features
+
+- **Full PDBx biological assembly expansion**: handles single operators (including non-numeric IDs `P`, `H`, `X0`, `X1`, `X2`), numeric ranges `(1-60)`, lists `(1,2,6,10)`, and Cartesian products `(X0)(1-60)` (`M_A * M_B` matrix composition), as well as `--assembly all` and `--assembly asym`.
+- **Covalent unit unification across linked `asym_id`s**:
+  - Assigns each expanded `(asym_id, oper)` copy a `subunit_id` and merges covalently bonded partners (e.g., N-linked glycans, covalent ligands, cyclic/branched sugars) via Union-Find into `covalent_unit_id` (all covalent links) and `same_type_unit_id` (same `entity_type` only).
+  - Preserves coordination (`metalc`) and H-bond (`hydrog`) entries in `_struct_conn` without merging subunits.
+  - Explicit `--merge-disulfides` toggle (default: off, keeping antibody H/L chains distinct while still recording disulfide bonds).
+  - Maps both same-operator and cross-symmetry (`ptnr*_symmetry != '1_555'`) `_struct_conn` entries.
+- **Explicit missing-residue tracking**: aligns observed coordinates against `_entity_poly_seq` to emit per-polymer `resolved_residues`, `missing_residues`, `coverage`, and N-term / internal / C-term `missing_spans` without injecting NaN dummy atoms into coordinate arrays.
+- **Structure cleaning**: altloc resolution (`auto`, `highest`, `all`, `none`, or specific char), optional water/hydrogen/crystallization-aid removal (retains catalytic metals), `MSE -> MET` normalization, and symmetry-center duplicate non-polymer clash deduplication.
+- **Transparent compression & parallel batch**: reads `.cif`, `.cif.gz`, `.cif.zst`, `.cif.lz4`; writes `.cif` or `.cif.gz`; `--batch <dir>` runs LPT file-size-scheduled multithreading with deterministic input-ordered JSONL summaries.
+
+## Usage
+
+```bash
+# Inspect biological assemblies in an entry
+zprep --info 1bev.cif.gz
+
+# Expand first biological assembly, clean, and write prepared mmCIF + JSON summary
+zprep 6vxx.cif.gz \
+  --remove-waters --remove-hydrogens --remove-aids --mse-to-met \
+  -o 6vxx_asm1.cif.gz --summary 6vxx_summary.json
+
+# Expand a specific assembly (e.g. icosahedral capsid assembly 6)
+zprep 1bev.cif.gz --assembly 6 -o 1bev_asm6.cif.gz
+
+# Unify disulfide-linked chains (e.g. insulin or IgG2a antibody)
+zprep 1igt.cif.gz --merge-disulfides --summary -
+
+# Parallel batch directory processing with deterministic JSONL output
+zprep --batch /path/to/mmcif_dir \
+  --out-dir ./prepared --gzip \
+  --summary-jsonl prepared_summary.jsonl \
+  --remove-waters --remove-aids --threads 8
+```
+
+## Output Annotations
+
+Prepared mmCIF files include:
+- `_zbiokit_subunit`: per-subunit table mapping `id`, `label`, `orig_asym_id`, `oper_id`, `entity_type`, `same_type_unit_id`, and `covalent_unit_id`.
+- `_struct_conn`: normalized bond edges referencing expanded subunit labels.
+- `_atom_site`: standard coordinates plus `zbiokit_subunit_id`, `zbiokit_same_type_unit_id`, and `zbiokit_covalent_unit_id`.
+
+## Scope & Limitations
+
+- Input format is currently mmCIF (`.cif`/`.mmcif`, plain or `.gz`/`.zst`/`.lz4`); BinaryCIF (`.bcif`) and legacy PDB inputs are not yet supported directly.
+- Missing-residue mapping reports residue-level gaps from `_entity_poly_seq`; atomic sidechain/loop reconstruction is out of scope (use `zfixer` for coordinate repair).
+- Crystallization-aid filtering uses a curated list of common buffer/cryoprotectant CCD codes (`SO4`, `GOL`, `EDO`, `PEG`, etc.) and intentionally retains metal ions.
+
+## Build & Test
+
+```bash
+zig build -Doptimize=ReleaseFast
+zig build test
+```
