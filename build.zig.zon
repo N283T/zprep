@@ -5,8 +5,8 @@
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .zbiokit_commons = .{
-            .url = "https://github.com/N283T/zbiokit-commons/archive/refs/tags/v0.11.1.tar.gz",
-            .hash = "zbiokit_commons-0.11.1-lQwT3jgsEwBpIio6Ryqi528EqPq-Hg-OMNtIXXM4szNr",
+            .url = "https://github.com/N283T/zbiokit-commons/archive/refs/tags/v0.11.2.tar.gz",
+            .hash = "zbiokit_commons-0.11.2-lQwT3pY-EwDpGKtjtERmpV0WIb6weGIWHl4aPE6nmcmx",
         },
     },
     .paths = .{
