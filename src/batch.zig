@@ -30,6 +30,7 @@ pub const BatchStats = struct {
     failed: usize,
     skipped: usize,
     total_assemblies: usize,
+    total_conformers: usize,
     total_atoms: usize,
 };
 
@@ -88,12 +89,13 @@ pub fn freeInputFiles(allocator: Allocator, items: []InputItem) void {
 
 const ItemSummary = struct {
     assemblies: usize,
+    conformers: usize,
     atoms: usize,
 };
 
 /// Execute a parallel batch over `items`. If `summary_writer` is non-null, writes
-/// one JSON line per prepared assembly (or an error JSON line on failure) strictly
-/// in lexicographical input order independent of thread count.
+/// one JSON line per prepared assembly/ensemble (or an error JSON line on failure)
+/// strictly in lexicographical input order independent of thread count.
 pub fn runBatchFiles(
     allocator: Allocator,
     io: std.Io,
@@ -149,27 +151,54 @@ pub fn runBatchFiles(
             defer res.deinit();
 
             const stem = root.stemFromPath(item.path);
+            var total_conformers: usize = 0;
             var total_atoms: usize = 0;
 
             var json_buf: std.Io.Writer.Allocating = .init(c.allocator);
             defer json_buf.deinit();
 
-            for (res.assemblies) |*asm_out| {
-                total_atoms += asm_out.atoms.len;
+            const expanded_mode = c.cfg.run.prep_opts.altloc_expand != .single;
+
+            for (res.ensembles) |*ens| {
+                total_conformers += ens.conformers.len;
+                for (ens.conformers) |conf| total_atoms += conf.atoms.len;
+
                 if (c.cfg.out_dir) |od| {
-                    const out_path = try root.formatOutputPath(
-                        c.allocator,
-                        od,
-                        stem,
-                        asm_out.assembly_id,
-                        c.cfg.gzip_output,
-                    );
-                    defer c.allocator.free(out_path);
-                    try root.writeAssemblyFile(c.allocator, c.io, out_path, asm_out, c.cfg.gzip_output);
+                    if (c.cfg.run.output_layout == .split and ens.conformers.len > 1) {
+                        for (ens.conformers) |*conf| {
+                            const out_path = try root.formatOutputPath(
+                                c.allocator,
+                                od,
+                                stem,
+                                conf.assembly_id,
+                                conf.conformer_label,
+                                c.cfg.gzip_output,
+                            );
+                            defer c.allocator.free(out_path);
+                            try root.writeAssemblyFile(c.allocator, c.io, out_path, conf, c.cfg.gzip_output);
+                        }
+                    } else if (ens.conformers.len > 0) {
+                        const out_path = try root.formatOutputPath(
+                            c.allocator,
+                            od,
+                            stem,
+                            ens.conformers[0].assembly_id,
+                            null,
+                            c.cfg.gzip_output,
+                        );
+                        defer c.allocator.free(out_path);
+                        try root.writeEnsembleFile(c.allocator, c.io, out_path, ens, c.cfg.gzip_output);
+                    }
                 }
+
                 if (c.emitter != null) {
-                    try prep.writeSummaryJson(&json_buf.writer, asm_out);
-                    try json_buf.writer.writeByte('\n');
+                    if (expanded_mode) {
+                        try prep.writeEnsembleSummaryJson(&json_buf.writer, ens);
+                        try json_buf.writer.writeByte('\n');
+                    } else if (ens.conformers.len > 0) {
+                        try prep.writeSummaryJson(&json_buf.writer, &ens.conformers[0]);
+                        try json_buf.writer.writeByte('\n');
+                    }
                 }
             }
 
@@ -178,7 +207,8 @@ pub fn runBatchFiles(
             }
 
             return .{
-                .assemblies = res.assemblies.len,
+                .assemblies = res.ensembles.len,
+                .conformers = total_conformers,
                 .atoms = total_atoms,
             };
         }
@@ -200,10 +230,12 @@ pub fn runBatchFiles(
     defer outcome.deinit();
 
     var total_assemblies: usize = 0;
+    var total_conformers: usize = 0;
     var total_atoms: usize = 0;
     for (outcome.results) |maybe_s| {
         if (maybe_s) |s| {
             total_assemblies += s.assemblies;
+            total_conformers += s.conformers;
             total_atoms += s.atoms;
         }
     }
@@ -214,6 +246,7 @@ pub fn runBatchFiles(
         .failed = outcome.failed,
         .skipped = outcome.skipped,
         .total_assemblies = total_assemblies,
+        .total_conformers = total_conformers,
         .total_atoms = total_atoms,
     };
 }

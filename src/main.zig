@@ -15,10 +15,10 @@ const usage_text =
     \\  zprep --batch <dir> [OPTIONS]
     \\
     \\SINGLE-FILE MODE:
-    \\  Expands a biological assembly (or asymmetric unit), resolves altlocs,
-    \\  applies cleaning filters, unifies covalently linked asym_ids into
-    \\  `same_type_unit_id` / `covalent_unit_id`, and maps `_entity_poly_seq`
-    \\  missing-residue spans.
+    \\  Expands a biological assembly (or asymmetric unit), resolves or enumerates
+    \\  altloc conformers, applies cleaning filters, unifies covalently linked
+    \\  asym_ids into `same_type_unit_id` / `covalent_unit_id`, and maps
+    \\  `_entity_poly_seq` missing-residue spans.
     \\
     \\BATCH MODE:
     \\  Recursively processes a directory of mmCIF files in parallel with LPT
@@ -30,6 +30,9 @@ const usage_text =
     \\  -o, --output PATH         Write prepared mmCIF (.cif or .cif.gz)
     \\      --summary PATH        Write JSON summary ('-' for stdout; default when no -o)
     \\      --altloc MODE         auto (default) | highest | all | none | <char>
+    \\      --altloc-expand MODE  single (default) | by-id | cartesian
+    \\      --max-conformers N    Cap conformers emitted by --altloc-expand (default: 64)
+    \\      --output-layout MODE  multi-model (default) | split
     \\      --model N             Keep specific pdbx_PDB_model_num (default: 1)
     \\      --all-models          Keep all models instead of model 1 only
     \\      --remove-waters       Remove water entities/residues (HOH/DOD/WAT)
@@ -125,6 +128,29 @@ fn parseArgs(args: []const []const u8) CliConfig {
                 cfg.run.prep_opts.altloc_id = v[0];
             } else {
                 fail("--altloc: invalid mode '{s}' (expected auto|highest|all|none|<char>)", .{v});
+            }
+        } else if (std.mem.eql(u8, a, "--altloc-expand")) {
+            const v = nextVal(args, &i, a);
+            if (std.ascii.eqlIgnoreCase(v, "single")) {
+                cfg.run.prep_opts.altloc_expand = .single;
+            } else if (std.ascii.eqlIgnoreCase(v, "by-id") or std.ascii.eqlIgnoreCase(v, "by_id") or std.ascii.eqlIgnoreCase(v, "id")) {
+                cfg.run.prep_opts.altloc_expand = .by_id;
+            } else if (std.ascii.eqlIgnoreCase(v, "cartesian") or std.ascii.eqlIgnoreCase(v, "all-combinations")) {
+                cfg.run.prep_opts.altloc_expand = .cartesian;
+            } else {
+                fail("--altloc-expand: invalid mode '{s}' (expected single|by-id|cartesian)", .{v});
+            }
+        } else if (std.mem.eql(u8, a, "--max-conformers")) {
+            const v = nextVal(args, &i, a);
+            cfg.run.prep_opts.max_conformers = std.fmt.parseInt(usize, v, 10) catch fail("--max-conformers: invalid integer '{s}'", .{v});
+        } else if (std.mem.eql(u8, a, "--output-layout")) {
+            const v = nextVal(args, &i, a);
+            if (std.ascii.eqlIgnoreCase(v, "multi-model") or std.ascii.eqlIgnoreCase(v, "multi_model") or std.ascii.eqlIgnoreCase(v, "multimodel")) {
+                cfg.run.output_layout = .multi_model;
+            } else if (std.ascii.eqlIgnoreCase(v, "split")) {
+                cfg.run.output_layout = .split;
+            } else {
+                fail("--output-layout: invalid mode '{s}' (expected multi-model|split)", .{v});
             }
         } else if (std.mem.eql(u8, a, "--model")) {
             const v = nextVal(args, &i, a);
@@ -265,7 +291,6 @@ pub fn main(init: std.process.Init) !void {
                 try fw.interface.flush();
             }
         } else if (cfg.out_dir == null) {
-            // Default when no --out-dir: stream JSONL summary to stdout.
             var sbuf: [64 * 1024]u8 = undefined;
             var stdout = std.Io.File.stdout().writer(io, &sbuf);
             stats = try zprep.batch.runBatchFiles(gpa, io, items, bcfg, &stdout.interface);
@@ -278,8 +303,8 @@ pub fn main(init: std.process.Init) !void {
         const elapsed_ms = @as(f64, @floatFromInt(t0.durationTo(t1).nanoseconds)) / 1e6;
         const rate = if (elapsed_ms > 0.0) (@as(f64, @floatFromInt(stats.succeeded)) * 1000.0 / elapsed_ms) else 0.0;
         std.debug.print(
-            "zprep batch: {d}/{d} files ok ({d} failed, {d} skipped), {d} assemblies, {d} atoms in {d:.1} ms ({d:.1} struct/s)\n",
-            .{ stats.succeeded, stats.total_files, stats.failed, stats.skipped, stats.total_assemblies, stats.total_atoms, elapsed_ms, rate },
+            "zprep batch: {d}/{d} files ok ({d} failed, {d} skipped), {d} assemblies, {d} conformers, {d} atoms in {d:.1} ms ({d:.1} struct/s)\n",
+            .{ stats.succeeded, stats.total_files, stats.failed, stats.skipped, stats.total_assemblies, stats.total_conformers, stats.total_atoms, elapsed_ms, rate },
         );
         if (stats.failed > 0) std.process.exit(1);
         return;
@@ -298,20 +323,41 @@ pub fn main(init: std.process.Init) !void {
 
     // Write prepared mmCIF(s) if requested.
     if (cfg.out_path) |op| {
-        if (res.assemblies.len == 1) {
-            zprep.writeAssemblyFile(gpa, io, op, &res.assemblies[0], cfg.gzip_output) catch |err| {
-                fail("{s}: {s}", .{ op, @errorName(err) });
-            };
+        if (res.ensembles.len == 1) {
+            const ens = &res.ensembles[0];
+            if (cfg.run.output_layout == .split and ens.conformers.len > 1) {
+                for (ens.conformers) |*conf| {
+                    const spath = try zprep.formatSplitFilePath(gpa, op, conf.conformer_label, cfg.gzip_output);
+                    defer gpa.free(spath);
+                    zprep.writeAssemblyFile(gpa, io, spath, conf, cfg.gzip_output) catch |err| {
+                        fail("{s}: {s}", .{ spath, @errorName(err) });
+                    };
+                }
+            } else {
+                zprep.writeEnsembleFile(gpa, io, op, ens, cfg.gzip_output) catch |err| {
+                    fail("{s}: {s}", .{ op, @errorName(err) });
+                };
+            }
         } else {
-            // Multiple assemblies (--assembly all): treat -o as output directory or stem prefix.
+            // Multiple assemblies (--assembly all): treat -o as output directory.
             const stem = zprep.stemFromPath(input_path);
             std.Io.Dir.cwd().createDirPath(io, op) catch {};
-            for (res.assemblies) |*asm_out| {
-                const path = try zprep.formatOutputPath(gpa, op, stem, asm_out.assembly_id, cfg.gzip_output);
-                defer gpa.free(path);
-                zprep.writeAssemblyFile(gpa, io, path, asm_out, cfg.gzip_output) catch |err| {
-                    fail("{s}: {s}", .{ path, @errorName(err) });
-                };
+            for (res.ensembles) |*ens| {
+                if (cfg.run.output_layout == .split and ens.conformers.len > 1) {
+                    for (ens.conformers) |*conf| {
+                        const path = try zprep.formatOutputPath(gpa, op, stem, conf.assembly_id, conf.conformer_label, cfg.gzip_output);
+                        defer gpa.free(path);
+                        zprep.writeAssemblyFile(gpa, io, path, conf, cfg.gzip_output) catch |err| {
+                            fail("{s}: {s}", .{ path, @errorName(err) });
+                        };
+                    }
+                } else if (ens.conformers.len > 0) {
+                    const path = try zprep.formatOutputPath(gpa, op, stem, ens.conformers[0].assembly_id, null, cfg.gzip_output);
+                    defer gpa.free(path);
+                    zprep.writeEnsembleFile(gpa, io, path, ens, cfg.gzip_output) catch |err| {
+                        fail("{s}: {s}", .{ path, @errorName(err) });
+                    };
+                }
             }
         }
     }
@@ -320,11 +366,17 @@ pub fn main(init: std.process.Init) !void {
     const emit_summary = cfg.summary_path != null or cfg.out_path == null;
     if (emit_summary) {
         const spath = cfg.summary_path orelse "-";
+        const expanded_mode = cfg.run.prep_opts.altloc_expand != .single;
         var aw: std.Io.Writer.Allocating = .init(gpa);
         defer aw.deinit();
-        for (res.assemblies) |*asm_out| {
-            try prep.writeSummaryJson(&aw.writer, asm_out);
-            try aw.writer.writeByte('\n');
+        for (res.ensembles) |*ens| {
+            if (expanded_mode) {
+                try prep.writeEnsembleSummaryJson(&aw.writer, ens);
+                try aw.writer.writeByte('\n');
+            } else if (ens.conformers.len > 0) {
+                try prep.writeSummaryJson(&aw.writer, &ens.conformers[0]);
+                try aw.writer.writeByte('\n');
+            }
         }
         if (std.mem.eql(u8, spath, "-")) {
             var sbuf: [4096]u8 = undefined;
@@ -344,18 +396,24 @@ pub fn main(init: std.process.Init) !void {
     }
 }
 
-test "parseArgs parses core preparation and batch flags" {
+test "parseArgs parses altloc expansion and batch flags" {
     const argv = [_][]const u8{
         "zprep",
         "--assembly",
         "6",
+        "--altloc",
+        "highest",
+        "--altloc-expand",
+        "cartesian",
+        "--max-conformers",
+        "32",
+        "--output-layout",
+        "split",
         "--remove-waters",
         "--remove-hydrogens",
         "--remove-aids",
         "--mse-to-met",
         "--merge-disulfides",
-        "--altloc",
-        "highest",
         "-o",
         "out.cif.gz",
         "1bev.cif.gz",
@@ -364,10 +422,13 @@ test "parseArgs parses core preparation and batch flags" {
     try std.testing.expectEqualStrings("1bev.cif.gz", cfg.input_path.?);
     try std.testing.expectEqualStrings("out.cif.gz", cfg.out_path.?);
     try std.testing.expectEqualStrings("6", cfg.run.assembly_mode.by_id);
+    try std.testing.expectEqual(core.altloc.AltLocMode.highest_occupancy, cfg.run.prep_opts.altloc_mode);
+    try std.testing.expectEqual(prep.ExpandMode.cartesian, cfg.run.prep_opts.altloc_expand);
+    try std.testing.expectEqual(@as(usize, 32), cfg.run.prep_opts.max_conformers);
+    try std.testing.expectEqual(zprep.OutputLayout.split, cfg.run.output_layout);
     try std.testing.expect(cfg.run.prep_opts.remove_waters);
     try std.testing.expect(cfg.run.prep_opts.remove_hydrogens);
     try std.testing.expect(cfg.run.prep_opts.remove_crystallization_aids);
     try std.testing.expect(cfg.run.prep_opts.mse_to_met);
     try std.testing.expect(cfg.run.prep_opts.merge_disulfides);
-    try std.testing.expectEqual(core.altloc.AltLocMode.highest_occupancy, cfg.run.prep_opts.altloc_mode);
 }
