@@ -20,6 +20,12 @@ Fast, standalone Zig CLI & library for **mmCIF biological assembly expansion, st
   - Microheterogeneity normalization (enabled by default; `--no-normalize-microhet` to disable): normalizes shared blank-altloc backbone `comp_id`s to the selected conformer's residue identity (e.g. `1EJG` residue 22 `PRO`/`SER`).
   - Output layouts: `--output-layout multi-model` (default: single multi-model mmCIF with `pdbx_PDB_model_num = 1..M` and `_zbiokit_conformer`) or `--output-layout split` (one `.cif[.gz]` per conformer).
   - Optional water/hydrogen/crystallization-aid removal (retains catalytic metals), `MSE -> MET` normalization, and symmetry-center duplicate non-polymer clash deduplication.
+- **Real-PDB edge-case handling**:
+  - `--assembly canonical` selects the highest-priority PDB biological assembly (`author_and_software_defined` > `author_defined` > `software_defined` > `complete ...`), plus `--max-atoms` / `--max-subunits` safety guards for giant capsids during batch runs.
+  - `--remove-zero-occ` strips unobserved `occupancy <= 0.0` coordinates; summary reports `exp_method`, `resolution`, `zero_occ_atoms`, `is_ca_only`, and `unk_residues`.
+  - `_pdbx_struct_mod_residue` parent mapping + `--normalize-mod-residues` (converts `SEP -> SER`, `TPO -> THR`, `PTR -> TYR`, `MLY -> LYS`, `MSE -> MET`, `PSU -> U`, etc. while stripping extra non-canonical heavy atoms).
+  - Symmetry-axis water deduplication (`--no-dedup-waters` to disable), optional inter-subunit clash count (`--check-assembly-clashes`), cyclic peptide (`is_cyclic`) and BIRD/PRD (`_pdbx_molecule.prd_id`) annotations.
+  - `--expand-models` expands multi-model NMR ensembles into separate models/files; automatic neutron H/D isotope deduplication within 0.3 Å (`--no-dedup-deuterium` to disable).
 - **Transparent compression & parallel batch**: reads `.cif`, `.cif.gz`, `.cif.zst`, `.cif.lz4`; writes `.cif` or `.cif.gz`; `--batch <dir>` runs LPT file-size-scheduled multithreading with deterministic input-ordered JSONL summaries.
 
 ## Usage

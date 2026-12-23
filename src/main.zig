@@ -25,13 +25,13 @@ const usage_text =
     \\  file-size scheduling and deterministic input-ordered JSONL output.
     \\
     \\OPTIONS:
-    \\  -a, --assembly SPEC       first (default) | all | asym | <assembly_id>
+    \\  -a, --assembly SPEC       first (default) | canonical | all | asym | <assembly_id>
     \\      --info                List available biological assemblies and exit
     \\  -o, --output PATH         Write prepared mmCIF (.cif or .cif.gz)
     \\      --summary PATH        Write JSON summary ('-' for stdout; default when no -o)
     \\      --altloc MODE         auto (default) | highest | all | none | <char>
     \\      --altloc-expand MODE  single (default) | by-id | cartesian
-    \\      --max-conformers N    Cap conformers emitted by --altloc-expand (default: 64)
+    \\      --max-conformers N    Cap conformers/models emitted (default: 64)
     \\      --output-layout MODE  multi-model (default) | split
     \\      --prune-clashes       Prune sterically clashing altloc/hetero combinations
     \\      --altloc-clash-cutoff R  Heavy-atom clash cutoff in Angstrom (default: 1.6)
@@ -39,14 +39,22 @@ const usage_text =
     \\      --hetero-overlap-cutoff R  Heavy-atom overlap cutoff in Angstrom (default: 1.5)
     \\      --no-normalize-microhet  Keep original shared backbone comp_id at microheterogeneity sites
     \\      --model N             Keep specific pdbx_PDB_model_num (default: 1)
-    \\      --all-models          Keep all models instead of model 1 only
+    \\      --all-models          Keep all models merged into one structure
+    \\      --expand-models       Expand each NMR/multi-model entry as a separate conformer
     \\      --remove-waters       Remove water entities/residues (HOH/DOD/WAT)
     \\      --remove-hydrogens    Remove hydrogen/deuterium atoms
+    \\      --remove-zero-occ     Remove atoms with occupancy <= 0.0
     \\      --remove-aids         Remove common crystallization aids (retains metals)
     \\      --mse-to-met          Convert MSE -> MET (SE -> SD/S)
+    \\      --normalize-mod-residues  Convert _pdbx_struct_mod_residue entries to standard parent_comp_id
     \\      --merge-disulfides    Merge disulfide-linked chains into one covalent_unit_id
     \\      --no-dedup-sym        Disable symmetry-center non-polymer clash dedup
+    \\      --no-dedup-waters     Disable symmetry-axis water deduplication
+    \\      --no-dedup-deuterium  Disable neutron H/D isotope deduplication (0.3 A)
     \\      --clash-cutoff R      Symmetry clash cutoff in Angstrom (default: 0.75)
+    \\      --check-assembly-clashes  Count inter-subunit heavy-atom clashes in expanded assembly
+    \\      --max-atoms N         Fail fast with AssemblyTooLarge if expanded atoms > N
+    \\      --max-subunits N      Fail fast with AssemblyTooLarge if expanded subunits > N
     \\
     \\BATCH OPTIONS:
     \\      --batch DIR           Process all mmCIF files recursively under DIR
@@ -105,6 +113,8 @@ fn parseArgs(args: []const []const u8) CliConfig {
             const v = nextVal(args, &i, a);
             if (std.ascii.eqlIgnoreCase(v, "first")) {
                 cfg.run.assembly_mode = .first;
+            } else if (std.ascii.eqlIgnoreCase(v, "canonical") or std.ascii.eqlIgnoreCase(v, "best")) {
+                cfg.run.assembly_mode = .canonical;
             } else if (std.ascii.eqlIgnoreCase(v, "all")) {
                 cfg.run.assembly_mode = .all;
             } else if (std.ascii.eqlIgnoreCase(v, "asym") or std.ascii.eqlIgnoreCase(v, "asymmetric")) {
@@ -176,21 +186,41 @@ fn parseArgs(args: []const []const u8) CliConfig {
         } else if (std.mem.eql(u8, a, "--all-models")) {
             cfg.run.prep_opts.model_num = null;
             cfg.run.prep_opts.first_model_only = false;
+        } else if (std.mem.eql(u8, a, "--expand-models")) {
+            cfg.run.prep_opts.expand_models = true;
+            cfg.run.prep_opts.model_num = null;
+            cfg.run.prep_opts.first_model_only = false;
         } else if (std.mem.eql(u8, a, "--remove-waters")) {
             cfg.run.prep_opts.remove_waters = true;
         } else if (std.mem.eql(u8, a, "--remove-hydrogens")) {
             cfg.run.prep_opts.remove_hydrogens = true;
+        } else if (std.mem.eql(u8, a, "--remove-zero-occ")) {
+            cfg.run.prep_opts.remove_zero_occupancy = true;
         } else if (std.mem.eql(u8, a, "--remove-aids")) {
             cfg.run.prep_opts.remove_crystallization_aids = true;
         } else if (std.mem.eql(u8, a, "--mse-to-met")) {
             cfg.run.prep_opts.mse_to_met = true;
+        } else if (std.mem.eql(u8, a, "--normalize-mod-residues")) {
+            cfg.run.prep_opts.normalize_mod_residues = true;
         } else if (std.mem.eql(u8, a, "--merge-disulfides")) {
             cfg.run.prep_opts.merge_disulfides = true;
         } else if (std.mem.eql(u8, a, "--no-dedup-sym")) {
             cfg.run.prep_opts.dedup_symmetry_ligands = false;
+        } else if (std.mem.eql(u8, a, "--no-dedup-waters")) {
+            cfg.run.prep_opts.dedup_symmetry_waters = false;
+        } else if (std.mem.eql(u8, a, "--no-dedup-deuterium")) {
+            cfg.run.prep_opts.dedup_deuterium = false;
         } else if (std.mem.eql(u8, a, "--clash-cutoff")) {
             const v = nextVal(args, &i, a);
             cfg.run.prep_opts.symmetry_clash_cutoff = std.fmt.parseFloat(f64, v) catch fail("--clash-cutoff: invalid float '{s}'", .{v});
+        } else if (std.mem.eql(u8, a, "--check-assembly-clashes")) {
+            cfg.run.prep_opts.check_assembly_clashes = true;
+        } else if (std.mem.eql(u8, a, "--max-atoms")) {
+            const v = nextVal(args, &i, a);
+            cfg.run.prep_opts.max_atoms = std.fmt.parseInt(usize, v, 10) catch fail("--max-atoms: invalid integer '{s}'", .{v});
+        } else if (std.mem.eql(u8, a, "--max-subunits")) {
+            const v = nextVal(args, &i, a);
+            cfg.run.prep_opts.max_subunits = std.fmt.parseInt(usize, v, 10) catch fail("--max-subunits: invalid integer '{s}'", .{v});
         } else if (std.mem.eql(u8, a, "--batch")) {
             cfg.batch_dir = nextVal(args, &i, a);
         } else if (std.mem.eql(u8, a, "--out-dir")) {
@@ -383,7 +413,7 @@ pub fn main(init: std.process.Init) !void {
     const emit_summary = cfg.summary_path != null or cfg.out_path == null;
     if (emit_summary) {
         const spath = cfg.summary_path orelse "-";
-        const expanded_mode = cfg.run.prep_opts.altloc_expand != .single;
+        const expanded_mode = cfg.run.prep_opts.altloc_expand != .single or cfg.run.prep_opts.expand_models;
         var aw: std.Io.Writer.Allocating = .init(gpa);
         defer aw.deinit();
         for (res.ensembles) |*ens| {

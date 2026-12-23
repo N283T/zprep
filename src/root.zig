@@ -14,6 +14,7 @@ const Allocator = std.mem.Allocator;
 pub const AssemblyMode = union(enum) {
     asymmetric_unit,
     first,
+    canonical,
     all,
     by_id: []const u8,
 };
@@ -85,6 +86,14 @@ pub fn prepareMmcifText(allocator: Allocator, text: []const u8, cfg: RunConfig) 
         .first => {
             var opts = cfg.prep_opts;
             opts.assembly = .first;
+            var arr = try allocator.alloc(prep.PreparedEnsemble, 1);
+            errdefer allocator.free(arr);
+            arr[0] = try prep.prepareMmcifEnsemble(allocator, text, opts);
+            return .{ .allocator = allocator, .ensembles = arr };
+        },
+        .canonical => {
+            var opts = cfg.prep_opts;
+            opts.assembly = .canonical;
             var arr = try allocator.alloc(prep.PreparedEnsemble, 1);
             errdefer allocator.free(arr);
             arr[0] = try prep.prepareMmcifEnsemble(allocator, text, opts);

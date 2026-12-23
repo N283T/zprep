@@ -157,7 +157,7 @@ pub fn runBatchFiles(
             var json_buf: std.Io.Writer.Allocating = .init(c.allocator);
             defer json_buf.deinit();
 
-            const expanded_mode = c.cfg.run.prep_opts.altloc_expand != .single;
+            const expanded_mode = c.cfg.run.prep_opts.altloc_expand != .single or c.cfg.run.prep_opts.expand_models;
 
             for (res.ensembles) |*ens| {
                 total_conformers += ens.conformers.len;
