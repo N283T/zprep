@@ -1,0 +1,21 @@
+{
+  "title": "zprep",
+  "description": "<p>Pure-Zig biological assembly expansion and mmCIF structure preparation toolkit (PDBx oper_expression, altloc/NMR conformer expansion, clash pruning, hetero merging, and parallel batching).</p>",
+  "upload_type": "software",
+  "access_right": "open",
+  "license": "MIT",
+  "creators": [
+    {
+      "name": "Nagae, Tsubasa",
+      "affiliation": "Artificial Intelligence Research Center (AIRC), National Institute of Advanced Industrial Science and Technology (AIST); Graduate School of Medical Life Science, Yokohama City University",
+      "orcid": "0009-0003-2202-8741"
+    }
+  ],
+  "keywords": [
+    "structural-biology",
+    "bioinformatics",
+    "mmcif",
+    "protein-structure",
+    "zig"
+  ]
+}
