@@ -1,5 +1,7 @@
 # zprep
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25596527.svg)](https://doi.org/10.5281/zenodo.25596527)
+
 Fast, standalone Zig CLI & library for **mmCIF biological assembly expansion, structure cleaning, covalent unit unification, and missing-residue mapping**, built on `zbiokit-commons` (`prep`, `compress`, `thread`).
 
 ## Features
