@@ -2,14 +2,56 @@
 //! structure cleaning, covalent unit unification, and missing-residue sequence
 //! mapping for mmCIF structures.
 
-const commons = @import("zbiokit_commons");
+pub const commons = @import("zbiokit_commons");
 pub const prep = commons.prep;
 pub const compress = commons.io.compress;
 pub const thread = commons.thread;
+pub const bcif_export = @import("bcif_export.zig");
 pub const batch = @import("batch.zig");
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+
+pub const OutputFormat = enum(u8) {
+    cif,
+    cif_gz,
+    bcif,
+    bcif_gz,
+
+    pub fn extension(self: OutputFormat) []const u8 {
+        return switch (self) {
+            .cif => ".cif",
+            .cif_gz => ".cif.gz",
+            .bcif => ".bcif",
+            .bcif_gz => ".bcif.gz",
+        };
+    }
+
+    pub fn isBcif(self: OutputFormat) bool {
+        return self == .bcif or self == .bcif_gz;
+    }
+
+    pub fn isGzip(self: OutputFormat) bool {
+        return self == .cif_gz or self == .bcif_gz;
+    }
+
+    pub fn parse(s: []const u8) ?OutputFormat {
+        if (std.ascii.eqlIgnoreCase(s, "cif") or std.ascii.eqlIgnoreCase(s, "mmcif")) return .cif;
+        if (std.ascii.eqlIgnoreCase(s, "cif.gz") or std.ascii.eqlIgnoreCase(s, "mmcif.gz")) return .cif_gz;
+        if (std.ascii.eqlIgnoreCase(s, "bcif")) return .bcif;
+        if (std.ascii.eqlIgnoreCase(s, "bcif.gz")) return .bcif_gz;
+        return null;
+    }
+
+    /// Infer output format from file path extension, with optional `--bcif` / `--gzip` overrides.
+    pub fn fromPath(path: []const u8, force_bcif: bool, force_gzip: bool) OutputFormat {
+        const is_gz = force_gzip or compress.gzip.hasExtension(path);
+        const inner = if (compress.gzip.hasExtension(path)) path[0 .. path.len - 3] else path;
+        const is_bcif = force_bcif or std.ascii.endsWithIgnoreCase(inner, ".bcif");
+        if (is_bcif) return if (is_gz) .bcif_gz else .bcif;
+        return if (is_gz) .cif_gz else .cif;
+    }
+};
 
 pub const AssemblyMode = union(enum) {
     asymmetric_unit,
@@ -30,12 +72,31 @@ pub const RunConfig = struct {
     assembly_mode: AssemblyMode = .first,
     prep_opts: prep.PrepOptions = .{},
     output_layout: OutputLayout = .multi_model,
+    /// When true, entries exceeding `--max-atoms` or `--max-subunits` (`error.AssemblyTooLarge`)
+    /// fall back cleanly to the asymmetric unit with `fallback_asym = true` instead of failing.
+    fallback_asym_on_too_large: bool = false,
     max_file_bytes: usize = 512 * 1024 * 1024,
+};
+
+pub const ConformerFallback = enum(u8) {
+    none,
+    by_id,
+    single,
+
+    pub fn name(self: ConformerFallback) []const u8 {
+        return switch (self) {
+            .none => "none",
+            .by_id => "by_id",
+            .single => "single",
+        };
+    }
 };
 
 pub const PreparedFileResult = struct {
     allocator: Allocator,
     ensembles: []prep.PreparedEnsemble,
+    fallback_asym: bool = false,
+    conformer_fallback: ConformerFallback = .none,
 
     pub fn deinit(self: *PreparedFileResult) void {
         for (self.ensembles) |*e| e.deinit();
@@ -74,6 +135,46 @@ pub fn prepareFile(allocator: Allocator, io: std.Io, path: []const u8, cfg: RunC
 }
 
 pub fn prepareMmcifText(allocator: Allocator, text: []const u8, cfg: RunConfig) !PreparedFileResult {
+    return prepareMmcifTextWithConformerFallback(allocator, text, cfg) catch |err| {
+        if (err == error.AssemblyTooLarge and cfg.fallback_asym_on_too_large and cfg.assembly_mode != .asymmetric_unit) {
+            var fb_cfg = cfg;
+            fb_cfg.assembly_mode = .asymmetric_unit;
+            fb_cfg.prep_opts.max_atoms = 0;
+            fb_cfg.prep_opts.max_subunits = 0;
+            var res = try prepareMmcifTextWithConformerFallback(allocator, text, fb_cfg);
+            res.fallback_asym = true;
+            return res;
+        }
+        return err;
+    };
+}
+
+fn prepareMmcifTextWithConformerFallback(allocator: Allocator, text: []const u8, cfg: RunConfig) !PreparedFileResult {
+    return prepareMmcifTextInner(allocator, text, cfg) catch |err| {
+        if (err == error.NoAtoms and cfg.prep_opts.prune_clashes and cfg.prep_opts.altloc_expand != .single) {
+            if (cfg.prep_opts.altloc_expand == .cartesian) {
+                var by_id_cfg = cfg;
+                by_id_cfg.prep_opts.altloc_expand = .by_id;
+                if (prepareMmcifTextInner(allocator, text, by_id_cfg)) |ok| {
+                    var out = ok;
+                    out.conformer_fallback = .by_id;
+                    return out;
+                } else |err2| {
+                    if (err2 != error.NoAtoms) return err2;
+                }
+            }
+            var single_cfg = cfg;
+            single_cfg.prep_opts.altloc_expand = .single;
+            single_cfg.prep_opts.prune_clashes = false;
+            var out = try prepareMmcifTextInner(allocator, text, single_cfg);
+            out.conformer_fallback = .single;
+            return out;
+        }
+        return err;
+    };
+}
+
+fn prepareMmcifTextInner(allocator: Allocator, text: []const u8, cfg: RunConfig) !PreparedFileResult {
     switch (cfg.assembly_mode) {
         .asymmetric_unit => {
             var opts = cfg.prep_opts;
@@ -135,19 +236,31 @@ pub fn prepareMmcifText(allocator: Allocator, text: []const u8, cfg: RunConfig) 
     }
 }
 
-/// Write a single `PreparedAssembly` to `path` as plain mmCIF or gzip-compressed `.cif.gz`.
-pub fn writeAssemblyFile(
+/// Write a single `PreparedAssembly` to `path` in mmCIF or BinaryCIF format (plain or `.gz`).
+pub fn writeAssemblyFileFmt(
     allocator: Allocator,
     io: std.Io,
     path: []const u8,
     asm_out: *const prep.PreparedAssembly,
-    force_gzip: bool,
+    fmt: OutputFormat,
+    bcif_opts: bcif_export.EncodeOptions,
 ) !void {
-    const use_gzip = force_gzip or compress.gzip.hasExtension(path);
     const file = try std.Io.Dir.cwd().createFile(io, path, .{});
     defer file.close(io);
 
-    if (use_gzip) {
+    if (fmt.isBcif()) {
+        const raw = try bcif_export.encodeAssembly(allocator, asm_out, bcif_opts);
+        defer allocator.free(raw);
+        const payload = if (fmt.isGzip())
+            try compress.gzip.compressSlice(allocator, raw, .default)
+        else
+            raw;
+        defer if (fmt.isGzip()) allocator.free(payload);
+        var fbuf: [64 * 1024]u8 = undefined;
+        var fw = file.writerStreaming(io, &fbuf);
+        try fw.interface.writeAll(payload);
+        try fw.interface.flush();
+    } else if (fmt.isGzip()) {
         var plain: std.Io.Writer.Allocating = .init(allocator);
         defer plain.deinit();
         try prep.writeMmcif(&plain.writer, asm_out);
@@ -165,19 +278,43 @@ pub fn writeAssemblyFile(
     }
 }
 
-/// Write a `PreparedEnsemble` to `path` as a single multi-model mmCIF (or `.cif.gz`).
-pub fn writeEnsembleFile(
+/// Write a single `PreparedAssembly` to `path` (infers `.cif`/`.cif.gz`/`.bcif`/`.bcif.gz` from extension).
+pub fn writeAssemblyFile(
+    allocator: Allocator,
+    io: std.Io,
+    path: []const u8,
+    asm_out: *const prep.PreparedAssembly,
+    force_gzip: bool,
+) !void {
+    const fmt = OutputFormat.fromPath(path, false, force_gzip);
+    return writeAssemblyFileFmt(allocator, io, path, asm_out, fmt, .{});
+}
+
+/// Write a `PreparedEnsemble` to `path` in mmCIF or BinaryCIF format (plain or `.gz`).
+pub fn writeEnsembleFileFmt(
     allocator: Allocator,
     io: std.Io,
     path: []const u8,
     ens: *const prep.PreparedEnsemble,
-    force_gzip: bool,
+    fmt: OutputFormat,
+    bcif_opts: bcif_export.EncodeOptions,
 ) !void {
-    const use_gzip = force_gzip or compress.gzip.hasExtension(path);
     const file = try std.Io.Dir.cwd().createFile(io, path, .{});
     defer file.close(io);
 
-    if (use_gzip) {
+    if (fmt.isBcif()) {
+        const raw = try bcif_export.encodeEnsemble(allocator, ens, bcif_opts);
+        defer allocator.free(raw);
+        const payload = if (fmt.isGzip())
+            try compress.gzip.compressSlice(allocator, raw, .default)
+        else
+            raw;
+        defer if (fmt.isGzip()) allocator.free(payload);
+        var fbuf: [64 * 1024]u8 = undefined;
+        var fw = file.writerStreaming(io, &fbuf);
+        try fw.interface.writeAll(payload);
+        try fw.interface.flush();
+    } else if (fmt.isGzip()) {
         var plain: std.Io.Writer.Allocating = .init(allocator);
         defer plain.deinit();
         try prep.writeEnsembleMmcif(&plain.writer, ens);
@@ -195,6 +332,18 @@ pub fn writeEnsembleFile(
     }
 }
 
+/// Write a `PreparedEnsemble` to `path` (infers `.cif`/`.cif.gz`/`.bcif`/`.bcif.gz` from extension).
+pub fn writeEnsembleFile(
+    allocator: Allocator,
+    io: std.Io,
+    path: []const u8,
+    ens: *const prep.PreparedEnsemble,
+    force_gzip: bool,
+) !void {
+    const fmt = OutputFormat.fromPath(path, false, force_gzip);
+    return writeEnsembleFileFmt(allocator, io, path, ens, fmt, .{});
+}
+
 /// Strip `.gz`/`.zst`/`.lz4` and `.cif`/`.mmcif` from a basename to get a clean file stem.
 pub fn stemFromPath(path: []const u8) []const u8 {
     const base = std.fs.path.basename(path);
@@ -208,17 +357,17 @@ pub fn stemFromPath(path: []const u8) []const u8 {
     return uncompressed;
 }
 
-/// Format an output mmCIF path inside `out_dir`.
-/// When `conformer_label` is non-null (split layout), produces `<dir>/<stem>_asm<id>_<label>.cif[.gz]`.
-pub fn formatOutputPath(
+/// Format an output path inside `out_dir` using `fmt`.
+/// When `conformer_label` is non-null (split layout), produces `<dir>/<stem>_asm<id>_<label><ext>`.
+pub fn formatOutputPathFmt(
     allocator: Allocator,
     out_dir: []const u8,
     stem: []const u8,
     assembly_id: []const u8,
     conformer_label: ?[]const u8,
-    gzip: bool,
+    fmt: OutputFormat,
 ) ![]u8 {
-    const ext = if (gzip) ".cif.gz" else ".cif";
+    const ext = fmt.extension();
     const prefix = if (out_dir.len == 0 or std.mem.eql(u8, out_dir, "."))
         ""
     else
@@ -236,21 +385,70 @@ pub fn formatOutputPath(
     return std.fmt.allocPrint(allocator, "{s}/{s}_asm{s}{s}", .{ prefix, stem, assembly_id, ext });
 }
 
-/// Insert a conformer suffix before `.cif` / `.cif.gz` for single-file `-o foo.cif.gz --output-layout split`.
-pub fn formatSplitFilePath(allocator: Allocator, base_path: []const u8, conformer_label: []const u8, force_gzip: bool) ![]u8 {
-    const is_gz = force_gzip or compress.gzip.hasExtension(base_path);
+/// Format a deterministic stem-only output path `<dir>/<stem><ext>` (or `<dir>/<shard>/<stem><ext>`).
+pub fn formatStemOutputPath(
+    allocator: Allocator,
+    out_dir: []const u8,
+    stem: []const u8,
+    fmt: OutputFormat,
+    shard_by_pdb: bool,
+) ![]u8 {
+    const ext = fmt.extension();
+    const prefix = if (out_dir.len == 0 or std.mem.eql(u8, out_dir, "."))
+        ""
+    else
+        std.mem.trimEnd(u8, out_dir, "/");
+
+    if (shard_by_pdb and stem.len >= 3) {
+        var shard_buf: [2]u8 = .{
+            std.ascii.toLower(stem[1]),
+            std.ascii.toLower(stem[2]),
+        };
+        if (prefix.len == 0) {
+            return std.fmt.allocPrint(allocator, "{s}/{s}{s}", .{ &shard_buf, stem, ext });
+        }
+        return std.fmt.allocPrint(allocator, "{s}/{s}/{s}{s}", .{ prefix, &shard_buf, stem, ext });
+    }
+    if (prefix.len == 0) {
+        return std.fmt.allocPrint(allocator, "{s}{s}", .{ stem, ext });
+    }
+    return std.fmt.allocPrint(allocator, "{s}/{s}{s}", .{ prefix, stem, ext });
+}
+
+/// Legacy wrapper for `formatOutputPathFmt` selecting `.cif` or `.cif.gz`.
+pub fn formatOutputPath(
+    allocator: Allocator,
+    out_dir: []const u8,
+    stem: []const u8,
+    assembly_id: []const u8,
+    conformer_label: ?[]const u8,
+    gzip: bool,
+) ![]u8 {
+    return formatOutputPathFmt(allocator, out_dir, stem, assembly_id, conformer_label, if (gzip) .cif_gz else .cif);
+}
+
+/// Insert a conformer suffix before `.cif`/`.cif.gz`/`.bcif`/`.bcif.gz` for single-file split output.
+pub fn formatSplitFilePathFmt(allocator: Allocator, base_path: []const u8, conformer_label: []const u8, fmt: OutputFormat) ![]u8 {
     const without_gz = if (compress.gzip.hasExtension(base_path)) base_path[0 .. base_path.len - 3] else base_path;
     const stem = if (std.ascii.endsWithIgnoreCase(without_gz, ".mmcif"))
         without_gz[0 .. without_gz.len - 6]
+    else if (std.ascii.endsWithIgnoreCase(without_gz, ".bcif"))
+        without_gz[0 .. without_gz.len - 5]
     else if (std.ascii.endsWithIgnoreCase(without_gz, ".cif"))
         without_gz[0 .. without_gz.len - 4]
     else
         without_gz;
-    const ext = if (is_gz) ".cif.gz" else ".cif";
-    return std.fmt.allocPrint(allocator, "{s}_{s}{s}", .{ stem, conformer_label, ext });
+    return std.fmt.allocPrint(allocator, "{s}_{s}{s}", .{ stem, conformer_label, fmt.extension() });
+}
+
+/// Legacy wrapper for `formatSplitFilePathFmt`.
+pub fn formatSplitFilePath(allocator: Allocator, base_path: []const u8, conformer_label: []const u8, force_gzip: bool) ![]u8 {
+    const fmt = OutputFormat.fromPath(base_path, false, force_gzip);
+    return formatSplitFilePathFmt(allocator, base_path, conformer_label, fmt);
 }
 
 test {
+    _ = bcif_export;
     _ = batch;
 }
 
@@ -343,4 +541,15 @@ test "prepareBytes handles all-assemblies and altloc conformer expansion" {
     try std.testing.expectEqual(@as(usize, 2), res.ensembles[0].conformers.len);
     try std.testing.expectEqual(@as(usize, 2), res.ensembles[0].conformers[0].atoms.len);
     try std.testing.expectEqual(@as(usize, 4), res.ensembles[1].conformers[1].atoms.len);
+
+    // Verify fallback_asym_on_too_large triggers cleanly when assembly exceeds max_atoms
+    var fb = try prepareBytes(alloc, sample, .{
+        .assembly_mode = .{ .by_id = "2" },
+        .fallback_asym_on_too_large = true,
+        .prep_opts = .{ .max_atoms = 3 },
+    });
+    defer fb.deinit();
+    try std.testing.expect(fb.fallback_asym);
+    try std.testing.expectEqual(@as(usize, 1), fb.ensembles.len);
+    try std.testing.expectEqualStrings("asymmetric_unit", fb.ensembles[0].conformers[0].assembly_id);
 }

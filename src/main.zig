@@ -27,7 +27,9 @@ const usage_text =
     \\OPTIONS:
     \\  -a, --assembly SPEC       first (default) | canonical | all | asym | <assembly_id>
     \\      --info                List available biological assemblies and exit
-    \\  -o, --output PATH         Write prepared mmCIF (.cif or .cif.gz)
+    \\  -o, --output PATH         Write prepared structure (.cif, .cif.gz, .bcif, or .bcif.gz)
+    \\      --bcif                Force BinaryCIF 0.3.0 output (combine with --gzip for .bcif.gz)
+    \\      --out-format FMT      Output format: cif | cif.gz | bcif | bcif.gz
     \\      --summary PATH        Write JSON summary ('-' for stdout; default when no -o)
     \\      --altloc MODE         auto (default) | highest | all | none | <char>
     \\      --altloc-expand MODE  single (default) | by-id | cartesian
@@ -55,11 +57,16 @@ const usage_text =
     \\      --check-assembly-clashes  Count inter-subunit heavy-atom clashes in expanded assembly
     \\      --max-atoms N         Fail fast with AssemblyTooLarge if expanded atoms > N
     \\      --max-subunits N      Fail fast with AssemblyTooLarge if expanded subunits > N
+    \\      --fallback-asym       On AssemblyTooLarge, fall back cleanly to asymmetric unit
     \\
     \\BATCH OPTIONS:
     \\      --batch DIR           Process all mmCIF files recursively under DIR
-    \\      --out-dir DIR         Output directory for prepared mmCIF files
-    \\      --gzip                Write gzip-compressed .cif.gz outputs in batch mode
+    \\      --manifest FILE       Process mmCIF file paths listed one per line in FILE
+    \\      --out-dir DIR         Output directory for prepared files
+    \\      --gzip                Write gzip-compressed outputs (.cif.gz or .bcif.gz)
+    \\      --shard-by-pdb        Shard batch outputs into 2-char PDB subdirs (<out-dir>/hh/...)
+    \\      --stem-filename       Use <stem><ext> without _asm<id> (enables fast pre-parse --skip-existing)
+    \\      --skip-existing       Skip outputs that already exist on disk
     \\      --summary-jsonl PATH  Write ordered JSONL summary ('-' for stdout)
     \\  -t, --threads N           Worker threads for batch mode (default: 0 = auto)
     \\      --fail-fast           Stop scheduling new files on first error
@@ -72,12 +79,18 @@ const usage_text =
 const CliConfig = struct {
     input_path: ?[]const u8 = null,
     batch_dir: ?[]const u8 = null,
+    manifest_path: ?[]const u8 = null,
     out_path: ?[]const u8 = null,
     out_dir: ?[]const u8 = null,
     summary_path: ?[]const u8 = null,
     summary_jsonl: ?[]const u8 = null,
     info_only: bool = false,
     gzip_output: bool = false,
+    bcif_output: bool = false,
+    out_format: ?zprep.OutputFormat = null,
+    skip_existing: bool = false,
+    shard_by_pdb: bool = false,
+    stem_filename: bool = false,
     threads: usize = 0,
     fail_fast: bool = false,
     run: zprep.RunConfig = .{},
@@ -221,12 +234,27 @@ fn parseArgs(args: []const []const u8) CliConfig {
         } else if (std.mem.eql(u8, a, "--max-subunits")) {
             const v = nextVal(args, &i, a);
             cfg.run.prep_opts.max_subunits = std.fmt.parseInt(usize, v, 10) catch fail("--max-subunits: invalid integer '{s}'", .{v});
+        } else if (std.mem.eql(u8, a, "--fallback-asym")) {
+            cfg.run.fallback_asym_on_too_large = true;
         } else if (std.mem.eql(u8, a, "--batch")) {
             cfg.batch_dir = nextVal(args, &i, a);
+        } else if (std.mem.eql(u8, a, "--manifest")) {
+            cfg.manifest_path = nextVal(args, &i, a);
         } else if (std.mem.eql(u8, a, "--out-dir")) {
             cfg.out_dir = nextVal(args, &i, a);
         } else if (std.mem.eql(u8, a, "--gzip")) {
             cfg.gzip_output = true;
+        } else if (std.mem.eql(u8, a, "--bcif")) {
+            cfg.bcif_output = true;
+        } else if (std.mem.eql(u8, a, "--out-format")) {
+            const v = nextVal(args, &i, a);
+            cfg.out_format = zprep.OutputFormat.parse(v) orelse fail("--out-format: invalid format '{s}' (expected cif|cif.gz|bcif|bcif.gz)", .{v});
+        } else if (std.mem.eql(u8, a, "--skip-existing")) {
+            cfg.skip_existing = true;
+        } else if (std.mem.eql(u8, a, "--shard-by-pdb")) {
+            cfg.shard_by_pdb = true;
+        } else if (std.mem.eql(u8, a, "--stem-filename")) {
+            cfg.stem_filename = true;
         } else if (std.mem.eql(u8, a, "--summary-jsonl")) {
             cfg.summary_jsonl = nextVal(args, &i, a);
         } else if (std.mem.eql(u8, a, "-t") or std.mem.eql(u8, a, "--threads")) {
@@ -242,13 +270,23 @@ fn parseArgs(args: []const []const u8) CliConfig {
         }
     }
 
-    if (cfg.batch_dir == null and cfg.input_path == null) {
-        fail("provide an input mmCIF file or --batch <dir> (see --help)", .{});
+    const is_batch = cfg.batch_dir != null or cfg.manifest_path != null;
+    if (!is_batch and cfg.input_path == null) {
+        fail("provide an input mmCIF file, --batch <dir>, or --manifest <file> (see --help)", .{});
     }
-    if (cfg.batch_dir != null and cfg.input_path != null) {
-        fail("cannot combine single input file with --batch", .{});
+    if (is_batch and cfg.input_path != null) {
+        fail("cannot combine single input file with --batch/--manifest", .{});
+    }
+    if (cfg.batch_dir != null and cfg.manifest_path != null) {
+        fail("cannot combine --batch and --manifest", .{});
     }
     return cfg;
+}
+
+fn resolveBatchFormat(cfg: CliConfig) zprep.OutputFormat {
+    if (cfg.out_format) |f| return f;
+    if (cfg.bcif_output) return if (cfg.gzip_output) .bcif_gz else .bcif;
+    return if (cfg.gzip_output) .cif_gz else .cif;
 }
 
 fn writeStdoutSlice(s: []const u8) void {
@@ -305,17 +343,26 @@ pub fn main(init: std.process.Init) !void {
     }
     const cfg = parseArgs(args);
 
-    if (cfg.batch_dir) |bdir| {
+    if (cfg.batch_dir != null or cfg.manifest_path != null) {
         const t0 = std.Io.Clock.awake.now(io);
-        const items = zprep.batch.collectInputFiles(gpa, io, bdir) catch |err| {
-            fail("--batch {s}: {s}", .{ bdir, @errorName(err) });
-        };
+        const items = if (cfg.batch_dir) |bdir|
+            zprep.batch.collectInputFiles(gpa, io, bdir) catch |err| {
+                fail("--batch {s}: {s}", .{ bdir, @errorName(err) });
+            }
+        else
+            zprep.batch.collectManifestFiles(gpa, io, cfg.manifest_path.?) catch |err| {
+                fail("--manifest {s}: {s}", .{ cfg.manifest_path.?, @errorName(err) });
+            };
         defer zprep.batch.freeInputFiles(gpa, items);
 
         const bcfg: zprep.batch.BatchConfig = .{
             .run = cfg.run,
             .out_dir = cfg.out_dir,
             .gzip_output = cfg.gzip_output,
+            .out_format = resolveBatchFormat(cfg),
+            .skip_existing = cfg.skip_existing,
+            .shard_by_pdb = cfg.shard_by_pdb,
+            .stem_filename = cfg.stem_filename,
             .threads = cfg.threads,
             .fail_fast = cfg.fail_fast,
         };
@@ -328,6 +375,9 @@ pub fn main(init: std.process.Init) !void {
                 stats = try zprep.batch.runBatchFiles(gpa, io, items, bcfg, &stdout.interface);
                 try stdout.interface.flush();
             } else {
+                if (std.fs.path.dirname(spath)) |pdir| {
+                    if (pdir.len > 0) std.Io.Dir.cwd().createDirPath(io, pdir) catch {};
+                }
                 const f = std.Io.Dir.cwd().createFile(io, spath, .{}) catch |err| {
                     fail("{s}: {s}", .{ spath, @errorName(err) });
                 };
@@ -350,8 +400,8 @@ pub fn main(init: std.process.Init) !void {
         const elapsed_ms = @as(f64, @floatFromInt(t0.durationTo(t1).nanoseconds)) / 1e6;
         const rate = if (elapsed_ms > 0.0) (@as(f64, @floatFromInt(stats.succeeded)) * 1000.0 / elapsed_ms) else 0.0;
         std.debug.print(
-            "zprep batch: {d}/{d} files ok ({d} failed, {d} skipped), {d} assemblies, {d} conformers, {d} atoms in {d:.1} ms ({d:.1} struct/s)\n",
-            .{ stats.succeeded, stats.total_files, stats.failed, stats.skipped, stats.total_assemblies, stats.total_conformers, stats.total_atoms, elapsed_ms, rate },
+            "zprep batch: {d}/{d} files ok ({d} failed, {d} skipped, {d} fallback_asym, {d} conf_fallback), {d} assemblies, {d} conformers, {d} atoms in {d:.1} ms ({d:.1} struct/s)\n",
+            .{ stats.succeeded, stats.total_files, stats.failed, stats.skipped, stats.fallback_asym_count, stats.conformer_fallback_count, stats.total_assemblies, stats.total_conformers, stats.total_atoms, elapsed_ms, rate },
         );
         if (stats.failed > 0) std.process.exit(1);
         return;
@@ -368,40 +418,46 @@ pub fn main(init: std.process.Init) !void {
     };
     defer res.deinit();
 
-    // Write prepared mmCIF(s) if requested.
+    // Write prepared structure(s) if requested.
+    const bcif_opts: zprep.bcif_export.EncodeOptions = .{
+        .fallback_asym = res.fallback_asym,
+        .conformer_fallback = res.conformer_fallback.name(),
+    };
     if (cfg.out_path) |op| {
         if (res.ensembles.len == 1) {
             const ens = &res.ensembles[0];
+            const fmt = cfg.out_format orelse zprep.OutputFormat.fromPath(op, cfg.bcif_output, cfg.gzip_output);
             if (cfg.run.output_layout == .split and ens.conformers.len > 1) {
                 for (ens.conformers) |*conf| {
-                    const spath = try zprep.formatSplitFilePath(gpa, op, conf.conformer_label, cfg.gzip_output);
+                    const spath = try zprep.formatSplitFilePathFmt(gpa, op, conf.conformer_label, fmt);
                     defer gpa.free(spath);
-                    zprep.writeAssemblyFile(gpa, io, spath, conf, cfg.gzip_output) catch |err| {
+                    zprep.writeAssemblyFileFmt(gpa, io, spath, conf, fmt, bcif_opts) catch |err| {
                         fail("{s}: {s}", .{ spath, @errorName(err) });
                     };
                 }
             } else {
-                zprep.writeEnsembleFile(gpa, io, op, ens, cfg.gzip_output) catch |err| {
+                zprep.writeEnsembleFileFmt(gpa, io, op, ens, fmt, bcif_opts) catch |err| {
                     fail("{s}: {s}", .{ op, @errorName(err) });
                 };
             }
         } else {
             // Multiple assemblies (--assembly all): treat -o as output directory.
             const stem = zprep.stemFromPath(input_path);
+            const fmt = resolveBatchFormat(cfg);
             std.Io.Dir.cwd().createDirPath(io, op) catch {};
             for (res.ensembles) |*ens| {
                 if (cfg.run.output_layout == .split and ens.conformers.len > 1) {
                     for (ens.conformers) |*conf| {
-                        const path = try zprep.formatOutputPath(gpa, op, stem, conf.assembly_id, conf.conformer_label, cfg.gzip_output);
+                        const path = try zprep.formatOutputPathFmt(gpa, op, stem, conf.assembly_id, conf.conformer_label, fmt);
                         defer gpa.free(path);
-                        zprep.writeAssemblyFile(gpa, io, path, conf, cfg.gzip_output) catch |err| {
+                        zprep.writeAssemblyFileFmt(gpa, io, path, conf, fmt, bcif_opts) catch |err| {
                             fail("{s}: {s}", .{ path, @errorName(err) });
                         };
                     }
                 } else if (ens.conformers.len > 0) {
-                    const path = try zprep.formatOutputPath(gpa, op, stem, ens.conformers[0].assembly_id, null, cfg.gzip_output);
+                    const path = try zprep.formatOutputPathFmt(gpa, op, stem, ens.conformers[0].assembly_id, null, fmt);
                     defer gpa.free(path);
-                    zprep.writeEnsembleFile(gpa, io, path, ens, cfg.gzip_output) catch |err| {
+                    zprep.writeEnsembleFileFmt(gpa, io, path, ens, fmt, bcif_opts) catch |err| {
                         fail("{s}: {s}", .{ path, @errorName(err) });
                     };
                 }
