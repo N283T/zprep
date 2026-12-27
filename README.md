@@ -28,7 +28,7 @@ Fast, standalone Zig CLI & library for **mmCIF biological assembly expansion, st
   - `_pdbx_struct_mod_residue` parent mapping + `--normalize-mod-residues` (converts `SEP -> SER`, `TPO -> THR`, `PTR -> TYR`, `MLY -> LYS`, `MSE -> MET`, `PSU -> U`, etc. while stripping extra non-canonical heavy atoms).
   - Symmetry-axis water deduplication (`--no-dedup-waters` to disable), optional inter-subunit clash count (`--check-assembly-clashes`), cyclic peptide (`is_cyclic`) and BIRD/PRD (`_pdbx_molecule.prd_id`) annotations.
   - `--expand-models` expands multi-model NMR ensembles into separate models/files; automatic neutron H/D isotope deduplication within 0.3 Å (`--no-dedup-deuterium` to disable).
-- **Transparent compression & parallel batch**: reads `.cif`, `.cif.gz`, `.cif.zst`, `.cif.lz4`; writes `.cif` or `.cif.gz`; `--batch <dir>` runs LPT file-size-scheduled multithreading with deterministic input-ordered JSONL summaries.
+- **Transparent compression, BinaryCIF 0.3.0 & parallel batch**: reads `.cif`, `.cif.gz`, `.cif.zst`, `.cif.lz4`; writes `.cif`, `.cif.gz`, `.bcif`, or `.bcif.gz` (`--out-format cif|cif.gz|bcif|bcif.gz` or extension auto-detection); `--batch <dir>` or `--manifest <file>` runs LPT file-size-scheduled multithreading with `--shard-by-pdb`, `--stem-filename`, `--skip-existing`, `--fallback-asym` (clean fallback to asymmetric unit when `--max-atoms`/`--max-subunits` is exceeded), and automatic conformer fallback (`by_id` → `single`) when `--prune-clashes` prunes all combinations.
 
 ## Usage
 
@@ -54,17 +54,22 @@ zprep 1crn.cif.gz --altloc-expand by-id -o 1crn_conformers.cif --summary -
 zprep 2hhj.cif.gz --remove-waters --altloc-expand cartesian --prune-clashes \
   --max-conformers 16 --output-layout split -o 2hhj_conf.cif.gz --summary -
 
-# Parallel batch directory processing with deterministic JSONL output
+# Parallel batch directory processing to sharded BinaryCIF (.bcif.gz) with resume & fallback
 zprep --batch /path/to/mmcif_dir \
-  --out-dir ./prepared --gzip \
-  --summary-jsonl prepared_summary.jsonl \
-  --remove-waters --remove-aids --threads 8
+  --out-dir ./prepared_bcif --out-format bcif.gz \
+  --assembly canonical --altloc-expand cartesian --prune-clashes \
+  --max-conformers 8 --expand-models --max-atoms 500000 --fallback-asym \
+  --shard-by-pdb --stem-filename --skip-existing \
+  --summary-jsonl prepared_summary.jsonl --threads 8
 ```
 
 ## Output Annotations
 
-Prepared mmCIF files include:
-- `_zbiokit_subunit`: per-subunit table mapping `id`, `label`, `orig_asym_id`, `oper_id`, `entity_type`, `same_type_unit_id`, and `covalent_unit_id`.
+Prepared mmCIF and BinaryCIF (`.bcif` / `.bcif.gz`) files include:
+- `_zbiokit_prep`: assembly ID/details, resolution, conformer count/truncation, altloc/microheterogeneity/hetero-overlap/clash-pruning counts, and `fallback_asym` / `conformer_fallback` flags.
+- `_zbiokit_conformer`: per-model conformer label, weight, atom count, and unit counts.
+- `_zbiokit_subunit`: per-subunit table mapping `id`, `label`, `orig_asym_id`, `oper_id`, `entity_type`, `same_type_unit_id`, `covalent_unit_id`, `prd_id`, and `is_cyclic`.
+- `_entity`, `_entity_poly`, `_entity_poly_seq`, and `_zbiokit_missing_span` (in `.bcif` exports): full polymer sequences and explicit missing-residue gaps for self-contained downstream repair.
 - `_struct_conn`: normalized bond edges referencing expanded subunit labels.
 - `_atom_site`: standard coordinates plus `zbiokit_subunit_id`, `zbiokit_same_type_unit_id`, and `zbiokit_covalent_unit_id`.
 
