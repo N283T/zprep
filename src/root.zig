@@ -75,7 +75,7 @@ pub const RunConfig = struct {
     /// When true, entries exceeding `--max-atoms` or `--max-subunits` (`error.AssemblyTooLarge`)
     /// fall back cleanly to the asymmetric unit with `fallback_asym = true` instead of failing.
     fallback_asym_on_too_large: bool = false,
-    max_file_bytes: usize = 512 * 1024 * 1024,
+    max_file_bytes: usize = 2 * 1024 * 1024 * 1024,
 };
 
 pub const ConformerFallback = enum(u8) {
