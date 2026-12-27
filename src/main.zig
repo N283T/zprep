@@ -57,6 +57,7 @@ const usage_text =
     \\      --check-assembly-clashes  Count inter-subunit heavy-atom clashes in expanded assembly
     \\      --max-atoms N         Fail fast with AssemblyTooLarge if expanded atoms > N
     \\      --max-subunits N      Fail fast with AssemblyTooLarge if expanded subunits > N
+    \\      --max-file-mb N       Max decompressed input size in MiB (default: 2048)
     \\      --fallback-asym       On AssemblyTooLarge, fall back cleanly to asymmetric unit
     \\
     \\BATCH OPTIONS:
@@ -234,6 +235,11 @@ fn parseArgs(args: []const []const u8) CliConfig {
         } else if (std.mem.eql(u8, a, "--max-subunits")) {
             const v = nextVal(args, &i, a);
             cfg.run.prep_opts.max_subunits = std.fmt.parseInt(usize, v, 10) catch fail("--max-subunits: invalid integer '{s}'", .{v});
+        } else if (std.mem.eql(u8, a, "--max-file-mb")) {
+            const v = nextVal(args, &i, a);
+            const mb = std.fmt.parseInt(usize, v, 10) catch fail("--max-file-mb: invalid integer '{s}'", .{v});
+            if (mb == 0) fail("--max-file-mb: must be >= 1", .{});
+            cfg.run.max_file_bytes = std.math.mul(usize, mb, 1024 * 1024) catch fail("--max-file-mb: value overflow '{s}'", .{v});
         } else if (std.mem.eql(u8, a, "--fallback-asym")) {
             cfg.run.fallback_asym_on_too_large = true;
         } else if (std.mem.eql(u8, a, "--batch")) {
@@ -522,6 +528,8 @@ test "parseArgs parses altloc expansion and batch flags" {
         "--remove-aids",
         "--mse-to-met",
         "--merge-disulfides",
+        "--max-file-mb",
+        "4096",
         "-o",
         "out.cif.gz",
         "1bev.cif.gz",
@@ -542,4 +550,5 @@ test "parseArgs parses altloc expansion and batch flags" {
     try std.testing.expect(cfg.run.prep_opts.remove_crystallization_aids);
     try std.testing.expect(cfg.run.prep_opts.mse_to_met);
     try std.testing.expect(cfg.run.prep_opts.merge_disulfides);
+    try std.testing.expectEqual(@as(usize, 4096 * 1024 * 1024), cfg.run.max_file_bytes);
 }
